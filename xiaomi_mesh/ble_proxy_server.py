@@ -145,6 +145,7 @@ _SOL_HCI = 0
 _HCI_FILTER_OPT = 2
 _HCI_PKT_COMMAND = 0x01
 _HCI_PKT_EVENT = 0x04
+_EVT_CMD_COMPLETE = 0x0E
 _EVT_LE_META_EVENT = 0x3E
 _LE_SUBEVT_ADV_REPORT = 0x02
 _LE_SUBEVT_EXT_ADV_REPORT = 0x0D
@@ -152,6 +153,13 @@ _HCI_OGF_LE = 0x08
 _HCI_OCF_LE_SET_ADV_PARAM = 0x0006
 _HCI_OCF_LE_SET_ADV_DATA = 0x0008
 _HCI_OCF_LE_SET_ADV_ENABLE = 0x000A
+_HCI_OCF_LE_SET_EXT_ADV_PARAM = 0x0036
+_HCI_OCF_LE_SET_EXT_ADV_DATA = 0x0037
+_HCI_OCF_LE_SET_EXT_ADV_ENABLE = 0x0039
+_HCI_OCF_LE_REMOVE_ADV_SET = 0x003C
+_HCI_STATUS_COMMAND_DISALLOWED = 0x0C
+_DEFAULT_EXT_ADV_HANDLE = 5
+_DEFAULT_EXT_ADV_INTERVAL_UNITS = 0x000020  # 20 ms (32 * 0.625 ms)
 
 
 def _hci_opcode(ogf: int, ocf: int) -> int:
@@ -422,6 +430,16 @@ def parse_hci_le_adv_event(pkt: bytes | memoryview) -> list[tuple[str, int, int,
     return out
 
 
+def build_hci_filter(
+    type_mask: int,
+    event_mask_lo: int,
+    event_mask_hi: int,
+    opcode: int = 0,
+) -> bytes:
+    """Pack Linux `<net/bluetooth/hci.h>` `struct hci_filter` (16 bytes with trailing 2-byte alignment padding)."""
+    return struct.pack("<IIIH2x", type_mask, event_mask_lo, event_mask_hi, opcode)
+
+
 def build_hci_le_adv_commands(net_pdu: bytes) -> tuple[bytes, bytes, bytes, bytes]:
     """Build 4 raw HCI commands to broadcast one SIG Mesh `0x2A` ADV-Bearer PDU."""
     if not (14 <= len(net_pdu) <= 29):
@@ -440,6 +458,65 @@ def build_hci_le_adv_commands(net_pdu: bytes) -> tuple[bytes, bytes, bytes, byte
     return params_cmd, data_cmd, enable_on, enable_off
 
 
+def build_hci_le_ext_adv_commands(
+    net_pdu: bytes,
+    *,
+    handle: int = _DEFAULT_EXT_ADV_HANDLE,
+    interval_units: int = _DEFAULT_EXT_ADV_INTERVAL_UNITS,
+) -> tuple[bytes, bytes, bytes, bytes]:
+    """Build 4 BLE 5.x Extended Advertising HCI commands emitting a legacy `ADV_NONCONN_IND` `0x2A` PDU.
+
+    Linux enables Extended Advertising on BLE 5.x controllers (such as Intel AX201),
+    which causes legacy `LE_SET_ADV_*` commands to fail with status `0x0C` (Command Disallowed).
+    Using Extended Advertising with `properties=0x0010` emits a standard legacy non-connectable
+    PDU compatible with all BLE 4.x/5.x Mesh devices at 20 ms intervals.
+    """
+    if not (14 <= len(net_pdu) <= 29):
+        raise ValueError(f"BLE Mesh Network PDU must be 14..29 bytes (got {len(net_pdu)})")
+    h = int(handle) & 0xFF
+    iv_int = max(0x000020, min(0xFFFFFF, int(interval_units)))
+    iv_bytes = struct.pack("<I", iv_int)[:3]
+    params_cmd = _hci_cmd(
+        _HCI_OGF_LE,
+        _HCI_OCF_LE_SET_EXT_ADV_PARAM,
+        struct.pack(
+            "<BH3s3sBBB6sBbBBBBB",
+            h,
+            0x0010,  # Legacy non-connectable non-scannable (ADV_NONCONN_IND)
+            iv_bytes,
+            iv_bytes,
+            0x07,  # Primary channels 37, 38, 39
+            0x00,  # Public own address
+            0x00,
+            b"\x00" * 6,
+            0x00,  # Filter policy
+            0x7F,  # Controller default TX power
+            0x01,  # LE 1M primary PHY
+            0x00,
+            0x01,  # LE 1M secondary PHY
+            0x00,
+            0x00,
+        ),
+    )
+    ad_struct = bytes((1 + len(net_pdu), 0x2A)) + net_pdu
+    data_cmd = _hci_cmd(
+        _HCI_OGF_LE,
+        _HCI_OCF_LE_SET_EXT_ADV_DATA,
+        struct.pack("<BBBB", h, 0x03, 0x01, len(ad_struct)) + ad_struct,
+    )
+    enable_on = _hci_cmd(
+        _HCI_OGF_LE,
+        _HCI_OCF_LE_SET_EXT_ADV_ENABLE,
+        struct.pack("<BBBHB", 1, 1, h, 0, 0),
+    )
+    enable_off = _hci_cmd(
+        _HCI_OGF_LE,
+        _HCI_OCF_LE_SET_EXT_ADV_ENABLE,
+        struct.pack("<BBBHB", 0, 1, h, 0, 0),
+    )
+    return params_cmd, data_cmd, enable_on, enable_off
+
+
 def _parse_hci_index(adapter: str) -> int:
     m = _HCI_INDEX_RE.search(adapter.strip())
     return int(m.group(1)) if m else 0
@@ -455,6 +532,10 @@ class LinuxRawHciMeshTransport:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._on_raw_adv: Callable[[int, int, int, bytes], None] | None = None
         self._tx_lock = asyncio.Lock()
+        self._use_ext_adv: bool = False
+        self._adv_mode_probed: bool = False
+        self._ext_adv_handle: int = _DEFAULT_EXT_ADV_HANDLE
+        self._cmd_status_waiter: tuple[int, asyncio.Future[int]] | None = None
         self.available: bool = False
 
     def start(self, loop: asyncio.AbstractEventLoop, on_raw_adv: Callable[[int, int, int, bytes], None]) -> bool:
@@ -474,11 +555,10 @@ class LinuxRawHciMeshTransport:
             return False
         try:
             sock.bind((self.hci_index,))
-            # struct hci_filter { uint32_t type_mask; uint32_t event_mask[2]; uint16_t opcode; } (14 bytes on LE Linux)
             type_mask = 1 << _HCI_PKT_EVENT
-            ev_lo = 0
+            ev_lo = 1 << _EVT_CMD_COMPLETE
             ev_hi = 1 << (_EVT_LE_META_EVENT - 32)
-            flt = struct.pack("<IIIH", type_mask, ev_lo, ev_hi, 0)
+            flt = build_hci_filter(type_mask, ev_lo, ev_hi, 0)
             sock.setsockopt(_SOL_HCI, _HCI_FILTER_OPT, flt)
             sock.setblocking(False)
         except Exception as exc:
@@ -519,7 +599,24 @@ class LinuxRawHciMeshTransport:
                 self.stop()
                 return
             mv = memoryview(pkt)
-            if len(mv) < 5 or mv[0] != _HCI_PKT_EVENT or mv[1] != _EVT_LE_META_EVENT:
+            if len(mv) < 5 or mv[0] != _HCI_PKT_EVENT:
+                continue
+            if mv[1] == _EVT_CMD_COMPLETE:
+                if len(mv) >= 7:
+                    opcode = struct.unpack_from("<H", mv, 4)[0]
+                    status = mv[6]
+                    if (
+                        opcode == _hci_opcode(_HCI_OGF_LE, _HCI_OCF_LE_SET_ADV_PARAM)
+                        and status == _HCI_STATUS_COMMAND_DISALLOWED
+                        and not self._use_ext_adv
+                    ):
+                        self._use_ext_adv = True
+                        self._adv_mode_probed = True
+                    waiter = self._cmd_status_waiter
+                    if waiter is not None and waiter[0] == opcode and not waiter[1].done():
+                        waiter[1].set_result(status)
+                continue
+            if mv[1] != _EVT_LE_META_EVENT:
                 continue
             plen = mv[2]
             if 3 + plen > len(mv) or plen < 2:
@@ -574,16 +671,44 @@ class LinuxRawHciMeshTransport:
             return False
         eff_ms = self.tx_duration_ms if duration_ms is None else max(20, min(500, int(duration_ms)))
         eff_rep = max(1, min(5, int(repeats or 1)))
-        cmds = build_hci_le_adv_commands(net_pdu)
         async with self._tx_lock:
             sock = self._sock
             loop = self._loop
             if sock is None or loop is None:
                 return False
             for _ in range(eff_rep):
+                use_ext = self._use_ext_adv
+                cmds = (
+                    build_hci_le_ext_adv_commands(net_pdu, handle=self._ext_adv_handle)
+                    if use_ext
+                    else build_hci_le_adv_commands(net_pdu)
+                )
                 adv_enabled = False
                 try:
-                    await loop.sock_sendall(sock, cmds[0])
+                    if not use_ext and not self._adv_mode_probed and self._on_raw_adv is not None:
+                        running_loop = asyncio.get_running_loop()
+                        waiter_fut: asyncio.Future[int] = running_loop.create_future()
+                        legacy_param_op = _hci_opcode(_HCI_OGF_LE, _HCI_OCF_LE_SET_ADV_PARAM)
+                        self._cmd_status_waiter = (legacy_param_op, waiter_fut)
+                        try:
+                            await loop.sock_sendall(sock, cmds[0])
+                            status = await asyncio.wait_for(waiter_fut, timeout=0.05)
+                        except asyncio.TimeoutError:
+                            status = -1
+                        finally:
+                            self._cmd_status_waiter = None
+                        self._adv_mode_probed = True
+                        if status == _HCI_STATUS_COMMAND_DISALLOWED:
+                            self._use_ext_adv = True
+                            _LOGGER.info(
+                                "Raw HCI hci%d rejected legacy LE_SET_ADV_PARAM (0x0C); "
+                                "switching to BLE 5.x Extended Advertising (20ms legacy-PDU TX)",
+                                self.hci_index,
+                            )
+                            cmds = build_hci_le_ext_adv_commands(net_pdu, handle=self._ext_adv_handle)
+                            await loop.sock_sendall(sock, cmds[0])
+                    else:
+                        await loop.sock_sendall(sock, cmds[0])
                     await loop.sock_sendall(sock, cmds[1])
                     await loop.sock_sendall(sock, cmds[2])
                     adv_enabled = True
@@ -604,9 +729,18 @@ class LinuxRawHciMeshTransport:
         self.available = False
         sock = self._sock
         loop = self._loop
+        use_ext = self._use_ext_adv
+        handle = self._ext_adv_handle
+        waiter = self._cmd_status_waiter
+        self._cmd_status_waiter = None
+        if waiter is not None and not waiter[1].done():
+            waiter[1].cancel()
         self._sock = None
         self._loop = None
         if sock is not None:
+            if use_ext:
+                with contextlib.suppress(OSError):
+                    sock.send(_hci_cmd(_HCI_OGF_LE, _HCI_OCF_LE_REMOVE_ADV_SET, struct.pack("<B", handle & 0xFF)))
             if loop is not None:
                 with contextlib.suppress(Exception):
                     loop.remove_reader(sock.fileno())

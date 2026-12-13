@@ -17,7 +17,9 @@ from xiaomi_mesh.ble_proxy_server import (
     ProxyGattCharacteristic,
     ProxyGattDescriptor,
     ProxyGattService,
+    build_hci_filter,
     build_hci_le_adv_commands,
+    build_hci_le_ext_adv_commands,
     build_raw_ad_from_bleak,
     encode_esphome_uuid_fields,
     encode_gatt_properties,
@@ -215,7 +217,11 @@ class TestBleProxyServer(unittest.IsolatedAsyncioTestCase):
             [("AA:BB:CC:DD:EE:FF", 1, -58, ad_mesh)],
         )
 
-        # 4. Build HCI LE TX commands
+        # 4. Build HCI filter (16 bytes for Linux struct hci_filter) & HCI LE TX commands
+        hci_flt = build_hci_filter(1 << 4, 1 << 0x0E, 1 << (0x3E - 32), 0)
+        self.assertEqual(len(hci_flt), 16)
+        self.assertEqual(hci_flt[-2:], b"\x00\x00")
+
         cmds = build_hci_le_adv_commands(mesh_pdu)
         self.assertEqual(len(cmds), 4)
         self.assertEqual(cmds[0][:3], b"\x01\x06\x20")  # LE Set Adv Params
@@ -224,6 +230,18 @@ class TestBleProxyServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cmds[3], b"\x01\x0a\x20\x01\x00")
         with self.assertRaises(ValueError):
             build_hci_le_adv_commands(b"\x00" * 13)
+
+        ext_cmds = build_hci_le_ext_adv_commands(mesh_pdu, handle=5, interval_units=0x000020)
+        self.assertEqual(len(ext_cmds), 4)
+        self.assertEqual(ext_cmds[0][:4], struct.pack("<BHB", 0x01, 0x2036, 25))
+        self.assertEqual(ext_cmds[0][4:13], struct.pack("<BH3s3s", 5, 0x0010, b"\x20\x00\x00", b"\x20\x00\x00"))
+        self.assertEqual(ext_cmds[1][:4], struct.pack("<BHB", 0x01, 0x2037, 4 + len(ad_mesh)))
+        self.assertEqual(ext_cmds[1][4:8], struct.pack("<BBBB", 5, 0x03, 0x01, len(ad_mesh)))
+        self.assertEqual(ext_cmds[1][8:], ad_mesh)
+        self.assertEqual(ext_cmds[2], struct.pack("<BHBBBBHB", 0x01, 0x2039, 6, 1, 1, 5, 0, 0))
+        self.assertEqual(ext_cmds[3], struct.pack("<BHBBBBHB", 0x01, 0x2039, 6, 0, 1, 5, 0, 0))
+        with self.assertRaises(ValueError):
+            build_hci_le_ext_adv_commands(b"\x00" * 13)
 
         # 5. CLI proxy args
         args = parse_args(["--proxy-only", "--proxy-port", "6055", "--proxy-name", "n1-box", "--proxy-raw-hci", "false", "--no-mdns"])
@@ -479,6 +497,62 @@ class TestBleProxyServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"\x01\x0a\x20\x01\x01", sent_cmds)
         self.assertEqual(sent_cmds[-1], b"\x01\x0a\x20\x01\x00")
         tr.stop()
+
+    async def test_raw_hci_auto_switches_to_extended_adv_on_command_disallowed(self) -> None:
+        sent_cmds: list[bytes] = []
+        rx_queue: list[bytes] = []
+
+        class _FakeExtAdvSocket:
+            def send(self, data: bytes) -> int:
+                sent_cmds.append(bytes(data))
+                return len(data)
+
+            def recv(self, _n: int) -> bytes:
+                if rx_queue:
+                    return rx_queue.pop(0)
+                raise BlockingIOError
+
+            def close(self) -> None:
+                return None
+
+            def fileno(self) -> int:
+                return -1
+
+        tr = LinuxRawHciMeshTransport(adapter="hci1", tx_duration_ms=20)
+
+        class _FakeExtLoop:
+            async def sock_sendall(self, _sock, data: bytes) -> None:
+                sent_cmds.append(bytes(data))
+                if data[:3] == b"\x01\x06\x20":
+                    # Simulate BLE 5.x controller rejecting legacy LE_SET_ADV_PARAM with 0x0C
+                    rx_queue.append(struct.pack("<BBBBHB", 0x04, 0x0E, 4, 1, 0x2006, 0x0C))
+                    tr._on_readable()
+
+            def remove_reader(self, _fd: int) -> None:
+                return None
+
+        tr._sock = _FakeExtAdvSocket()  # type: ignore[assignment]
+        tr._loop = _FakeExtLoop()  # type: ignore[assignment]
+        tr._on_raw_adv = lambda *_a: None
+        tr.available = True
+
+        pdu = bytes(range(14, 32))
+        ok1 = await tr.send_mesh_pdu(pdu, duration_ms=20, repeats=1)
+        self.assertTrue(ok1)
+        self.assertTrue(tr._use_ext_adv)
+        opcodes_1 = [struct.unpack_from("<H", c, 1)[0] for c in sent_cmds]
+        self.assertEqual(opcodes_1, [0x2006, 0x2036, 0x2037, 0x2039, 0x2039])
+
+        sent_cmds.clear()
+        ok2 = await tr.send_mesh_pdu(pdu, duration_ms=20, repeats=1)
+        self.assertTrue(ok2)
+        opcodes_2 = [struct.unpack_from("<H", c, 1)[0] for c in sent_cmds]
+        self.assertEqual(opcodes_2, [0x2036, 0x2037, 0x2039, 0x2039])
+
+        sent_cmds.clear()
+        tr.stop()
+        self.assertEqual(len(sent_cmds), 1)
+        self.assertEqual(struct.unpack_from("<H", sent_cmds[0], 1)[0], 0x203C)
 
     async def test_multi_arg_send_mesh_pdu_batch_parsing(self) -> None:
         calls: list[tuple[bytes, int | None, int]] = []
